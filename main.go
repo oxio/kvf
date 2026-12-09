@@ -11,22 +11,29 @@ import (
 var version = "dev"
 
 func init() {
-	// If version wasn't set via ldflags, try to get it from build info
-	// This allows `go install` users to see a meaningful version
-	if version == "dev" {
-		if info, ok := debug.ReadBuildInfo(); ok {
-			for _, setting := range info.Settings {
-				if setting.Key == "vcs.revision" {
-					if len(setting.Value) >= 7 {
-						version = setting.Value[:7] // short commit hash
-					} else {
-						version = setting.Value
-					}
-					break
-				}
+	// If version wasn't set via ldflags, try to get it from build info.
+	// This allows `go install` users to see a meaningful version.
+	if info, ok := debug.ReadBuildInfo(); ok {
+		version = resolveVersion(version, info)
+	}
+}
+
+func resolveVersion(current string, info *debug.BuildInfo) string {
+	if current != "dev" || info == nil {
+		return current
+	}
+	if info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "vcs.revision" && setting.Value != "" {
+			if len(setting.Value) >= 7 {
+				return setting.Value[:7] // short commit hash
 			}
+			return setting.Value
 		}
 	}
+	return current
 }
 
 func main() {
