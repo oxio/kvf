@@ -34,9 +34,10 @@ func NewItem(key string, val string) (*Item, error) {
 		Key: key,
 		Val: val,
 	}
-	// Newlines and leading/trailing whitespace would be lost on the next
-	// read, so values containing them must be wrapped in double quotes.
-	if strings.Contains(val, "\n") || val != strings.TrimSpace(val) {
+	// Newlines, leading/trailing whitespace, or a leading quote character
+	// would be lost or misparsed on the next read, so wrap in double quotes.
+	if strings.Contains(val, "\n") || val != strings.TrimSpace(val) ||
+		strings.HasPrefix(val, "\"") || strings.HasPrefix(val, "'") {
 		item.Quote = "\""
 	}
 	return item, nil
@@ -63,5 +64,15 @@ func (i *Item) ToLine() string {
 	if i.IsComment {
 		return fmt.Sprintf("# %s\n", i.Val)
 	}
-	return fmt.Sprintf("%s=%s%s%s\n", i.Key, i.Quote, i.Val, i.Quote)
+	val := i.Val
+	if i.Quote != "" {
+		val = escapeQuotedValue(val, i.Quote)
+	}
+	return fmt.Sprintf("%s=%s%s%s\n", i.Key, i.Quote, val, i.Quote)
+}
+
+func escapeQuotedValue(val string, quote string) string {
+	val = strings.ReplaceAll(val, `\`, `\\`)
+	val = strings.ReplaceAll(val, quote, `\`+quote)
+	return val
 }

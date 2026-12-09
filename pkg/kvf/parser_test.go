@@ -132,8 +132,7 @@ func TestParse_EscapedQuote_DoubleQuote(t *testing.T) {
 	// Complete - the escaped quote should not close the value
 	item2, _ := parser.Parse(`continue"`)
 	assert.Equal(t, ParseStateComplete, item2.ParseState)
-	// The escaped quote backslash is preserved in the value
-	assert.Equal(t, "line1 with \\\"quote\ncontinue", item2.Val)
+	assert.Equal(t, "line1 with \"quote\ncontinue", item2.Val)
 }
 
 func TestParse_EscapedQuote_SingleQuote(t *testing.T) {
@@ -146,8 +145,101 @@ func TestParse_EscapedQuote_SingleQuote(t *testing.T) {
 	// Complete - the escaped quote should not close the value
 	item2, _ := parser.Parse(`continue'`)
 	assert.Equal(t, ParseStateComplete, item2.ParseState)
-	// The escaped quote backslash is preserved in the value
-	assert.Equal(t, "line1 with \\'quote\ncontinue", item2.Val)
+	assert.Equal(t, "line1 with 'quote\ncontinue", item2.Val)
+}
+
+func TestParse_SingleLineEscapes(t *testing.T) {
+	testCases := []struct {
+		name     string
+		line     string
+		expected string
+	}{
+		{
+			name:     "escaped double quotes",
+			line:     `D="\"x\""`,
+			expected: `"x"`,
+		},
+		{
+			name:     "escaped backslash",
+			line:     `D="\\"`,
+			expected: `\`,
+		},
+		{
+			name:     "escaped backslash before closing quote",
+			line:     `D="a\\"`,
+			expected: `a\`,
+		},
+		{
+			name:     "escaped backslash and quote",
+			line:     `D="\\\"x\\\""`,
+			expected: `\"x\"`,
+		},
+		{
+			name:     "other backslashes preserved",
+			line:     `D="C:\Users\foo"`,
+			expected: `C:\Users\foo`,
+		},
+		{
+			name:     "escaped single quotes and backslash",
+			line:     `D='it\'s \\ here'`,
+			expected: `it's \ here`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			parser := NewLineParser()
+			item, err := parser.Parse(tc.line)
+			assert.NoError(t, err)
+			assert.Equal(t, ParseStateComplete, item.ParseState)
+			assert.Equal(t, tc.expected, item.Val)
+		})
+	}
+}
+
+func TestParse_EscapedClosingQuoteStartsMultiLine(t *testing.T) {
+	parser := NewLineParser()
+
+	item1, err := parser.Parse(`K="a\"`)
+	assert.NoError(t, err)
+	assert.Equal(t, ParseStateMultiLineStart, item1.ParseState)
+	assert.True(t, parser.IsInMultiLine())
+
+	item2, err := parser.Parse(`b"`)
+	assert.NoError(t, err)
+	assert.Equal(t, ParseStateComplete, item2.ParseState)
+	assert.Equal(t, "a\"\nb", item2.Val)
+	assert.False(t, parser.IsInMultiLine())
+}
+
+func TestParse_MultiLineLeadingNewlines(t *testing.T) {
+	parser := NewLineParser()
+
+	item1, err := parser.Parse(`K="`)
+	assert.NoError(t, err)
+	assert.Equal(t, ParseStateMultiLineStart, item1.ParseState)
+
+	item2, err := parser.Parse("")
+	assert.NoError(t, err)
+	assert.Equal(t, ParseStateMultiLineContinue, item2.ParseState)
+
+	item3, err := parser.Parse(`line3"`)
+	assert.NoError(t, err)
+	assert.Equal(t, ParseStateComplete, item3.ParseState)
+	assert.Equal(t, "\n\nline3", item3.Val)
+}
+
+func TestParse_MultiLinePreservesTrailingSpaceOnFirstLine(t *testing.T) {
+	parser := NewLineParser()
+
+	item1, err := parser.Parse(`K="line1  `)
+	assert.NoError(t, err)
+	assert.Equal(t, ParseStateMultiLineStart, item1.ParseState)
+
+	item2, err := parser.Parse(`line2"`)
+	assert.NoError(t, err)
+	assert.Equal(t, ParseStateComplete, item2.ParseState)
+	assert.Equal(t, "line1  \nline2", item2.Val)
 }
 
 func TestParse_Comment(t *testing.T) {
@@ -261,4 +353,19 @@ func TestNewItem_EmptyKey(t *testing.T) {
 	_, err := NewItem("", "value")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "key is empty")
+}
+
+func TestNewItem_WithLeadingQuote(t *testing.T) {
+	for _, val := range []string{`"x"`, `'x'`, `"unbalanced`, `'unbalanced`, `"`, `'`} {
+		item, err := NewItem("key", val)
+		assert.NoError(t, err)
+		assert.Equal(t, `"`, item.Quote, "expected quoting for %q", val)
+	}
+}
+
+func TestItem_ToLine_EscapesQuotedValues(t *testing.T) {
+	assert.Equal(t, "A=\"\\\"x\\\"\"\n", (&Item{Key: "A", Val: `"x"`, Quote: `"`}).ToLine())
+	assert.Equal(t, "A=\"a\\\\b\\\"c\"\n", (&Item{Key: "A", Val: `a\b"c`, Quote: `"`}).ToLine())
+	assert.Equal(t, "A='it\\'s\\\\ok'\n", (&Item{Key: "A", Val: `it's\ok`, Quote: `'`}).ToLine())
+	assert.Equal(t, "A=has \"inner\" \\ quote\n", (&Item{Key: "A", Val: `has "inner" \ quote`, Quote: ``}).ToLine())
 }

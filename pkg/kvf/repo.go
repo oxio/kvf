@@ -80,6 +80,7 @@ func (r *FileRepo) Set(item *Item) error {
 }
 
 func (r *FileRepo) makeReader(collection *ItemCollection) fileop.ReaderFunc {
+	r.parser.Reset()
 	// Track the current multi-line item being accumulated
 	var currentMultiLineItem *Item
 
@@ -116,6 +117,9 @@ func (r *FileRepo) makeReader(collection *ItemCollection) fileop.ReaderFunc {
 
 func (r *FileRepo) makeUpdater(collection *ItemCollection, incoming *Item) fileop.UpdateFunc {
 	return func() error {
+		if r.parser.IsInMultiLine() {
+			return fmt.Errorf("unclosed multi-line value for key: %s", r.parser.GetCurrentKey())
+		}
 		found := false
 		for k, item := range *collection.Items {
 			if item.Key == incoming.Key {

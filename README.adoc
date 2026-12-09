@@ -184,7 +184,7 @@ World!'
 
 Multi-line values are supported using both double and single quotes. The opening quote starts the value, and the matching closing quote ends it. All content between, including newlines, is preserved.
 
-To include a literal quote character inside a multi-line value, escape it with a backslash:
+To include a literal quote or backslash character inside a quoted value (single-line or multi-line), escape it with a backslash (`\"`, `\'`, or `\\`):
 
 ----
 KEY="This has an \"escaped\" quote inside"

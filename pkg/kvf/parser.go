@@ -3,6 +3,7 @@ package kvf
 import (
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 type LineParser struct {
@@ -33,46 +34,49 @@ func (p *LineParser) Parse(line string) (*Item, error) {
 		return p.continueMultiLine(line)
 	}
 
-	line = strings.TrimSpace(line)
+	trimmed := strings.TrimSpace(line)
 
 	item := &Item{ParseState: ParseStateComplete}
 
-	if line == "" {
+	if trimmed == "" {
 		return &Item{IsEmpty: true, ParseState: ParseStateComplete}, nil
-	} else if strings.HasPrefix(line, "#") {
+	} else if strings.HasPrefix(trimmed, "#") {
 		item.IsComment = true
-		item.Val = strings.TrimSpace(strings.TrimLeft(line, "#"))
+		item.Val = strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
 	} else {
 		parts := strings.SplitN(line, "=", 2)
 		if len(parts) != 2 {
-			return nil, fmt.Errorf("invalid line: %s", line)
+			return nil, fmt.Errorf("invalid line: %s", trimmed)
 		}
 		item.Key = strings.TrimSpace(parts[0])
-		item.Val = strings.TrimSpace(parts[1])
+		rawVal := strings.TrimLeftFunc(parts[1], unicode.IsSpace)
 
 		// Check for quoted values
-		if strings.HasPrefix(item.Val, "\"") {
+		if strings.HasPrefix(rawVal, "\"") {
 			item.Quote = "\""
-		} else if strings.HasPrefix(item.Val, "'") {
+		} else if strings.HasPrefix(rawVal, "'") {
 			item.Quote = "'"
 		}
 
 		// Handle quoted values
 		if item.Quote != "" {
-			// Check if this is a multi-line value (quote not closed on same line)
-			if !p.isCompleteQuotedValue(item.Val, item.Quote) {
+			rest := rawVal[1:]
+			closingIdx := p.findClosingQuote(rest, item.Quote)
+			if closingIdx < 0 {
 				// Start multi-line mode
 				p.inMultiLine = true
 				p.currentKey = item.Key
 				p.currentQuote = item.Quote
 				p.lineBuffer.Reset()
 				// Store the value without the opening quote
-				p.lineBuffer.WriteString(item.Val[1:])
+				p.lineBuffer.WriteString(rest)
 				item.ParseState = ParseStateMultiLineStart
 				return item, nil
 			}
-			// Single-line quoted value - strip quotes
-			item.Val = item.Val[1 : len(item.Val)-1]
+			// Single-line quoted value - extract and unescape
+			item.Val = unescapeQuotedValue(rest[:closingIdx], item.Quote)
+		} else {
+			item.Val = strings.TrimSpace(parts[1])
 		}
 	}
 
@@ -94,16 +98,14 @@ func (p *LineParser) continueMultiLine(line string) (*Item, error) {
 		// Found closing quote - complete the multi-line value
 		p.lineBuffer.WriteString("\n")
 		p.lineBuffer.WriteString(line[:closingIdx])
-		item.Val = p.lineBuffer.String()
+		item.Val = unescapeQuotedValue(p.lineBuffer.String(), p.currentQuote)
 		item.ParseState = ParseStateComplete
 
 		// Reset parser state
 		p.Reset()
 	} else {
 		// Still continuing - add newline and append
-		if p.lineBuffer.Len() > 0 {
-			p.lineBuffer.WriteString("\n")
-		}
+		p.lineBuffer.WriteString("\n")
 		p.lineBuffer.WriteString(line)
 		item.Val = p.lineBuffer.String()
 	}
@@ -111,13 +113,23 @@ func (p *LineParser) continueMultiLine(line string) (*Item, error) {
 	return item, nil
 }
 
-// isCompleteQuotedValue checks if a quoted value is complete on a single line
-func (p *LineParser) isCompleteQuotedValue(val string, quote string) bool {
-	if len(val) < 2 {
-		return false
+// unescapeQuotedValue decodes \\ and \<quote> escape sequences inside a quoted value.
+func unescapeQuotedValue(val string, quote string) string {
+	if !strings.Contains(val, `\`) {
+		return val
 	}
-	// Must start and end with the same quote
-	return strings.HasPrefix(val, quote) && strings.HasSuffix(val, quote) && len(val) >= 2
+	q := quote[0]
+	var b strings.Builder
+	b.Grow(len(val))
+	for i := 0; i < len(val); i++ {
+		if val[i] == '\\' && i+1 < len(val) && (val[i+1] == '\\' || val[i+1] == q) {
+			b.WriteByte(val[i+1])
+			i++
+		} else {
+			b.WriteByte(val[i])
+		}
+	}
+	return b.String()
 }
 
 // findClosingQuote finds the index of the closing quote in a line,

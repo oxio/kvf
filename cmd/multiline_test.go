@@ -197,6 +197,99 @@ continues"
 
 	outContent, err := io.ReadAll(outBuff)
 	assert.NoError(t, err)
-	// The escaped quote backslash is preserved
-	assert.Equal(t, "line with \\\"quote\ncontinues", string(outContent))
+	assert.Equal(t, "line with \"quote\ncontinues", string(outContent))
+}
+
+func TestQuoteRoundTrip_Issue22(t *testing.T) {
+	roundTrip := func(t *testing.T, key, val string) {
+		t.Helper()
+		filePath := getRandomTestFilePath()
+		defer removeTestFile(filePath)
+
+		setCmd := newSetCmd()
+		setCmd.SetArgs([]string{filePath, key, val})
+		assert.NoError(t, setCmd.Execute())
+
+		// Setting another key rewrites the file; verify the first key survives intact.
+		setOtherCmd := newSetCmd()
+		setOtherCmd.SetArgs([]string{filePath, "OTHER", "ok"})
+		assert.NoError(t, setOtherCmd.Execute())
+
+		getCmd := newGetCmd()
+		outBuff := bytes.NewBufferString("")
+		getCmd.SetOut(outBuff)
+		getCmd.SetArgs([]string{filePath, key})
+		assert.NoError(t, getCmd.Execute())
+		got, err := io.ReadAll(outBuff)
+		assert.NoError(t, err)
+		assert.Equal(t, val, string(got))
+
+		getOtherCmd := newGetCmd()
+		otherBuff := bytes.NewBufferString("")
+		getOtherCmd.SetOut(otherBuff)
+		getOtherCmd.SetArgs([]string{filePath, "OTHER"})
+		assert.NoError(t, getOtherCmd.Execute())
+		gotOther, err := io.ReadAll(otherBuff)
+		assert.NoError(t, err)
+		assert.Equal(t, "ok", string(gotOther))
+	}
+
+	cases := []struct {
+		name string
+		val  string
+	}{
+		{"wrapped in double quotes", `"x"`},
+		{"wrapped in single quotes", `'x'`},
+		{"unbalanced double quote", `"unbalanced`},
+		{"unbalanced single quote", `'unbalanced`},
+		{"single double quote", `"`},
+		{"single single quote", `'`},
+		{"escaped quotes literal", `\"x\"`},
+		{"multiline with quotes", "multi\n\"line\""},
+		{"multiline with trailing backslash", "multi\\\n\"line\"\\"},
+		{"leading and trailing newlines", "\nhello\n"},
+		{"leading space and quote", ` "quoted" `},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			roundTrip(t, "K", tc.val)
+		})
+	}
+}
+
+func TestUpdateSingleQuotedKeyWithSingleQuote(t *testing.T) {
+	tmpFile, err := createRandomTestFileWithContent("K='initial'\n")
+	assert.NoError(t, err)
+	defer removeTestFile(tmpFile.Name())
+
+	setCmd := newSetCmd()
+	setCmd.SetArgs([]string{tmpFile.Name(), "K", `it's a \ test`})
+	assert.NoError(t, setCmd.Execute())
+
+	getCmd := newGetCmd()
+	outBuff := bytes.NewBufferString("")
+	getCmd.SetOut(outBuff)
+	getCmd.SetArgs([]string{tmpFile.Name(), "K"})
+	assert.NoError(t, getCmd.Execute())
+
+	got, err := io.ReadAll(outBuff)
+	assert.NoError(t, err)
+	assert.Equal(t, `it's a \ test`, string(got))
+}
+
+func TestSetRejectsUnclosedMultiLineFile(t *testing.T) {
+	original := "C=\"unbalanced\n"
+	tmpFile, err := createRandomTestFileWithContent(original)
+	assert.NoError(t, err)
+	defer removeTestFile(tmpFile.Name())
+
+	setCmd, _, _ := setUpTestSetCmd()
+	setCmd.SetArgs([]string{tmpFile.Name(), "NEXT", "ok"})
+	err = setCmd.Execute()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unclosed multi-line value")
+
+	// File must not be corrupted or truncated
+	assertFileContentEquals(t, tmpFile.Name(), original)
 }
