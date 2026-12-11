@@ -2,9 +2,11 @@ package fileop
 
 import (
 	"bufio"
+	"errors"
 	"github.com/oxio/kvf/v2/internal/lock"
 	"io"
 	"os"
+	"strings"
 )
 
 type FileAdapter interface {
@@ -82,17 +84,26 @@ func (adapter *DefaultAdapter) EnsureReadByLine(lineCallback ReaderFunc) error {
 	return err
 }
 
-func (adapter *DefaultAdapter) readLine(fp *os.File, lineCallback ReaderFunc) (err error) {
-	scanner := bufio.NewScanner(fp)
-	for scanner.Scan() {
-		line := scanner.Text()
-		err = lineCallback(line)
-		if err != nil {
-			return err
+func (adapter *DefaultAdapter) readLine(r io.Reader, lineCallback ReaderFunc) error {
+	reader := bufio.NewReader(r)
+	for {
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return readErr
+		}
+
+		if len(line) > 0 || readErr == nil {
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			if err := lineCallback(line); err != nil {
+				return err
+			}
+		}
+
+		if errors.Is(readErr, io.EOF) {
+			return nil
 		}
 	}
-
-	return err
 }
 
 func (adapter *DefaultAdapter) EnsureUpdate(
