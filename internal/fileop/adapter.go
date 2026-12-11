@@ -156,6 +156,31 @@ func (adapter *DefaultAdapter) EnsureUpdate(
 		return err
 	}
 
+	return adapter.writeAtomically(perm, writeCallback)
+}
+
+func (adapter *DefaultAdapter) EnsureWrite(writeCallback WriterFunc) (retErr error) {
+	l, err := lock.New(adapter.filePath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if releaseErr := l.Release(); releaseErr != nil && retErr == nil {
+			retErr = releaseErr
+		}
+	}()
+
+	perm := os.FileMode(0644)
+	if info, err := os.Stat(adapter.filePath); err == nil {
+		perm = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	return adapter.writeAtomically(perm, writeCallback)
+}
+
+func (adapter *DefaultAdapter) writeAtomically(perm os.FileMode, writeCallback WriterFunc) error {
 	dir := filepath.Dir(adapter.filePath)
 	tmp, err := os.CreateTemp(dir, ".kvf-tmp-*")
 	if err != nil {
@@ -200,34 +225,4 @@ func (adapter *DefaultAdapter) EnsureUpdate(
 	cleanup = false
 
 	return nil
-}
-
-func (adapter *DefaultAdapter) EnsureWrite(writeCallback WriterFunc) (retErr error) {
-	l, err := lock.New(adapter.filePath)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if relErr := l.Release(); relErr != nil && retErr == nil {
-			retErr = relErr
-		}
-	}()
-
-	fp, err := os.OpenFile(adapter.filePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if closeErr := fp.Close(); closeErr != nil && retErr == nil {
-			retErr = closeErr
-		}
-	}()
-
-	writer := bufio.NewWriter(fp)
-	_, err = writeCallback(writer)
-	if err != nil {
-		return err
-	}
-
-	return writer.Flush()
 }
