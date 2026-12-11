@@ -365,3 +365,92 @@ func TestFileRepo_ConcurrentSetAndGet(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf("v%d", i), item.Val)
 	}
 }
+
+func TestFileRepo_FindAllCollection_SinglePassMultiKeyLookup(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "config.kvf")
+
+	content := strings.Join([]string{
+		"# Header comment",
+		"",
+		"HOST=localhost",
+		`PORT="8080"`,
+		"EMPTY=",
+		"MULTI=\"line1",
+		"line2\"",
+		"DUP=first",
+		"DUP=second",
+		"",
+	}, "\n")
+	require.NoError(t, os.WriteFile(filePath, []byte(content), 0644))
+
+	counter := &countingAdapter{FileAdapter: fileop.NewFileAdapter(filePath, false)}
+	repo := &FileRepo{
+		adapter: counter,
+		parser:  NewLineParser(),
+	}
+
+	col, err := repo.FindAllCollection()
+	require.NoError(t, err)
+	assert.Equal(t, 1, counter.readByLineCalls, "FindAllCollection should read the file only once")
+
+	host, ok := col.Get("HOST")
+	assert.True(t, ok)
+	assert.Equal(t, "localhost", host)
+
+	port, ok := col.Get("PORT")
+	assert.True(t, ok)
+	assert.Equal(t, "8080", port)
+
+	emptyVal, ok := col.Get("EMPTY")
+	assert.True(t, ok)
+	assert.Equal(t, "", emptyVal)
+
+	multi, ok := col.Get("MULTI")
+	assert.True(t, ok)
+	assert.Equal(t, "line1\nline2", multi)
+
+	dup, ok := col.Get("DUP")
+	assert.True(t, ok)
+	assert.Equal(t, "first", dup)
+
+	_, ok = col.Get("NON_EXISTENT")
+	assert.False(t, ok)
+
+	// Multiple lookups must not trigger any additional file reads.
+	assert.Equal(t, 1, counter.readByLineCalls)
+}
+
+func TestFileRepo_FindAllCollection_Errors(t *testing.T) {
+	t.Run("missing file returns error when noErrorOnInaccessibleFile is false", func(t *testing.T) {
+		dir := t.TempDir()
+		repo := NewFileRepo(filepath.Join(dir, "missing.kvf"), false)
+
+		col, err := repo.FindAllCollection()
+		assert.Error(t, err)
+		assert.Nil(t, col)
+	})
+
+	t.Run("missing file returns empty collection when noErrorOnInaccessibleFile is true", func(t *testing.T) {
+		dir := t.TempDir()
+		repo := NewFileRepo(filepath.Join(dir, "missing.kvf"), true)
+
+		col, err := repo.FindAllCollection()
+		require.NoError(t, err)
+		require.NotNil(t, col)
+		_, ok := col.Get("ANY")
+		assert.False(t, ok)
+	})
+
+	t.Run("unclosed multiline value returns error", func(t *testing.T) {
+		dir := t.TempDir()
+		filePath := filepath.Join(dir, "broken.kvf")
+		require.NoError(t, os.WriteFile(filePath, []byte("BROKEN=\"unclosed\n"), 0644))
+
+		repo := NewFileRepo(filePath, false)
+		col, err := repo.FindAllCollection()
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "unclosed multi-line value")
+		assert.Nil(t, col)
+	})
+}

@@ -57,6 +57,24 @@ func (ic *ItemCollection) Add(item *Item) {
 	*ic.Items = append(*ic.Items, item)
 }
 
+// Get returns the value of the first non-empty, non-comment item matching key,
+// along with true. If the key is empty, not found, or the collection is nil,
+// it returns "", false.
+func (ic *ItemCollection) Get(key string) (string, bool) {
+	if ic == nil || ic.Items == nil || key == "" {
+		return "", false
+	}
+	for _, item := range *ic.Items {
+		if item == nil || item.IsEmpty || item.IsComment {
+			continue
+		}
+		if item.Key == key {
+			return item.Val, true
+		}
+	}
+	return "", false
+}
+
 func (i *Item) ToLine() string {
 	if i.IsEmpty {
 		return "\n"
