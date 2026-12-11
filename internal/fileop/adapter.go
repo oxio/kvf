@@ -2,9 +2,10 @@ package fileop
 
 import (
 	"bufio"
-	"github.com/oxio/kvf/v2/internal/lock"
-	"io"
 	"os"
+	"path/filepath"
+
+	"github.com/oxio/kvf/v2/internal/lock"
 )
 
 type FileAdapter interface {
@@ -35,7 +36,17 @@ func NewFileAdapter(filePath string, noErrOnInaccessibleFile bool) *DefaultAdapt
 	}
 }
 
-func (adapter *DefaultAdapter) ReadByLine(lineCallback ReaderFunc) error {
+func (adapter *DefaultAdapter) ReadByLine(lineCallback ReaderFunc) (retErr error) {
+	l, err := lock.New(adapter.filePath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if releaseErr := l.Release(); releaseErr != nil && retErr == nil {
+			retErr = releaseErr
+		}
+	}()
+
 	fp, err := os.Open(adapter.filePath)
 	if err != nil {
 		if adapter.noErrOnInaccessibleFile && (os.IsNotExist(err) || os.IsPermission(err)) {
@@ -43,43 +54,51 @@ func (adapter *DefaultAdapter) ReadByLine(lineCallback ReaderFunc) error {
 		}
 		return err
 	}
-	defer func(file *os.File) {
-		err = file.Close()
-	}(fp)
+	defer func() {
+		if closeErr := fp.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
 
-	l, err := lock.New(fp.Name())
+	return adapter.readLine(fp, lineCallback)
+}
+
+func (adapter *DefaultAdapter) EnsureReadByLine(lineCallback ReaderFunc) (retErr error) {
+	l, err := lock.New(adapter.filePath)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		err = l.Release()
+		if releaseErr := l.Release(); releaseErr != nil && retErr == nil {
+			retErr = releaseErr
+		}
 	}()
 
-	err = adapter.readLine(fp, lineCallback)
-
-	return err
-}
-
-func (adapter *DefaultAdapter) EnsureReadByLine(lineCallback ReaderFunc) error {
 	fp, err := os.OpenFile(adapter.filePath, os.O_RDONLY|os.O_CREATE, 0644)
 	if err != nil {
 		return err
 	}
-	defer func(file *os.File) {
-		err = file.Close()
-	}(fp)
+	defer func() {
+		if closeErr := fp.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
 
-	l, err := lock.New(fp.Name())
+	return adapter.readLine(fp, lineCallback)
+}
+
+func (adapter *DefaultAdapter) readExistingFile(lineCallback ReaderFunc) (retErr error) {
+	fp, err := os.Open(adapter.filePath)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		err = l.Release()
+		if closeErr := fp.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
 	}()
 
-	err = adapter.readLine(fp, lineCallback)
-
-	return err
+	return adapter.readLine(fp, lineCallback)
 }
 
 func (adapter *DefaultAdapter) readLine(fp *os.File, lineCallback ReaderFunc) (err error) {
@@ -99,48 +118,73 @@ func (adapter *DefaultAdapter) EnsureUpdate(
 	readCallback ReaderFunc,
 	updateCallback UpdateFunc,
 	writeCallback WriterFunc,
-) error {
+) (retErr error) {
 	l, err := lock.New(adapter.filePath)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		err = l.Release()
+		if releaseErr := l.Release(); releaseErr != nil && retErr == nil {
+			retErr = releaseErr
+		}
 	}()
 
-	fp, err := os.OpenFile(adapter.filePath, os.O_RDWR|os.O_CREATE, 0644)
-	if err != nil {
-		return err
-	}
-	defer func(file *os.File) {
-		err = file.Close()
-	}(fp)
-
-	writer := bufio.NewWriter(fp)
-	defer func(writer *bufio.Writer) {
-		err = writer.Flush()
-	}(writer)
-
-	err = adapter.readLine(fp, readCallback)
-	if err != nil {
+	perm := os.FileMode(0644)
+	if info, err := os.Stat(adapter.filePath); err == nil {
+		perm = info.Mode().Perm()
+		if err := adapter.readExistingFile(readCallback); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 
-	err = updateCallback()
-	if err != nil {
+	if err := updateCallback(); err != nil {
 		return err
 	}
 
-	_, err = fp.Seek(0, io.SeekStart)
+	dir := filepath.Dir(adapter.filePath)
+	tmp, err := os.CreateTemp(dir, ".kvf-tmp-*")
 	if err != nil {
 		return err
 	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-	bytesWritten, err := writeCallback(writer)
-	if err != nil {
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	err = fp.Truncate(bytesWritten)
 
-	return err
+	writer := bufio.NewWriter(tmp)
+	if _, err := writeCallback(writer); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+
+	if err := writer.Flush(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	if err := os.Rename(tmpPath, adapter.filePath); err != nil {
+		return err
+	}
+	cleanup = false
+
+	return nil
 }
