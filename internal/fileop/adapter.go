@@ -17,6 +17,7 @@ type FileAdapter interface {
 		updateCallback UpdateFunc,
 		writeCallback WriterFunc,
 	) error
+	EnsureWrite(writeCallback WriterFunc) error
 }
 
 type ReaderFunc func(line string) error
@@ -154,4 +155,34 @@ func (adapter *DefaultAdapter) EnsureUpdate(
 	err = fp.Truncate(bytesWritten)
 
 	return err
+}
+
+func (adapter *DefaultAdapter) EnsureWrite(writeCallback WriterFunc) (retErr error) {
+	l, err := lock.New(adapter.filePath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if relErr := l.Release(); relErr != nil && retErr == nil {
+			retErr = relErr
+		}
+	}()
+
+	fp, err := os.OpenFile(adapter.filePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := fp.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
+
+	writer := bufio.NewWriter(fp)
+	_, err = writeCallback(writer)
+	if err != nil {
+		return err
+	}
+
+	return writer.Flush()
 }
