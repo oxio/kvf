@@ -1,6 +1,7 @@
 package fileop
 
 import (
+	"bufio"
 	"errors"
 	"io"
 	"os"
@@ -164,6 +165,41 @@ func TestReadByLine_FileWithCRLFAndLongLine(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"first=one", largeLine, "last=two"}, lines)
+}
+
+func TestEnsureWrite_CreatesAndTruncates(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "write.kvf")
+	adapter := NewFileAdapter(filePath, false)
+
+	// Create new file
+	err := adapter.EnsureWrite(func(writer *bufio.Writer) (int64, error) {
+		n, err := writer.WriteString("a=1\nb=2\nc=3\n")
+		return int64(n), err
+	})
+	require.NoError(t, err)
+
+	raw, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.Equal(t, "a=1\nb=2\nc=3\n", string(raw))
+
+	// Overwrite with shorter content to verify truncation
+	err = adapter.EnsureWrite(func(writer *bufio.Writer) (int64, error) {
+		n, err := writer.WriteString("x=9\n")
+		return int64(n), err
+	})
+	require.NoError(t, err)
+
+	raw, err = os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.Equal(t, "x=9\n", string(raw))
+
+	// Propagate writer callback error
+	writeErr := errors.New("write failed")
+	err = adapter.EnsureWrite(func(writer *bufio.Writer) (int64, error) {
+		return 0, writeErr
+	})
+	require.ErrorIs(t, err, writeErr)
 }
 
 var _ io.Reader = &failingReader{}

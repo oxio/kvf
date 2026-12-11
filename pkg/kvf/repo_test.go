@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/oxio/kvf/v2/internal/fileop"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -94,4 +95,197 @@ func TestFileRepo_LineEndingsAndTrailingNewline(t *testing.T) {
 			assert.Equal(t, "v3", (*items)[2].Val)
 		})
 	}
+}
+
+type countingAdapter struct {
+	fileop.FileAdapter
+	readByLineCalls   int
+	ensureUpdateCalls int
+	ensureWriteCalls  int
+}
+
+func (c *countingAdapter) ReadByLine(lineCallback fileop.ReaderFunc) error {
+	c.readByLineCalls++
+	return c.FileAdapter.ReadByLine(lineCallback)
+}
+
+func (c *countingAdapter) EnsureUpdate(
+	readCallback fileop.ReaderFunc,
+	updateCallback fileop.UpdateFunc,
+	writeCallback fileop.WriterFunc,
+) error {
+	c.ensureUpdateCalls++
+	return c.FileAdapter.EnsureUpdate(readCallback, updateCallback, writeCallback)
+}
+
+func (c *countingAdapter) EnsureWrite(writeCallback fileop.WriterFunc) error {
+	c.ensureWriteCalls++
+	return c.FileAdapter.EnsureWrite(writeCallback)
+}
+
+func TestFileRepo_SetAll_UpdatesAppendsAndPreservesFormattingInSingleWrite(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "config.kvf")
+
+	initial := "# header comment\n\nexisting_quoted=\"old1\"\nexisting_plain=old2\n# middle comment\nkeep=untouched\n"
+	require.NoError(t, os.WriteFile(filePath, []byte(initial), 0644))
+
+	counter := &countingAdapter{FileAdapter: fileop.NewFileAdapter(filePath, false)}
+	repo := &FileRepo{
+		adapter: counter,
+		parser:  NewLineParser(),
+	}
+
+	err := repo.SetAll([]*Item{
+		{Key: "existing_quoted", Val: "new1"},             // empty Quote should preserve existing `"`
+		{Key: "existing_plain", Val: "new2", Quote: "'"},  // non-empty Quote should update Quote
+		{Key: "appended_first", Val: "val1"},              // new key appended in order
+		{Key: "appended_second", Val: "val2", Quote: `"`}, // second new key appended in order
+		{Key: "appended_first", Val: "val1_override"},     // duplicate key in same batch updates in place
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, counter.ensureUpdateCalls, "SetAll should perform a single EnsureUpdate cycle")
+	assert.Equal(t, 0, counter.ensureWriteCalls)
+
+	raw, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+
+	expected := strings.Join([]string{
+		"# header comment",
+		"",
+		`existing_quoted="new1"`,
+		`existing_plain='new2'`,
+		"# middle comment",
+		"keep=untouched",
+		"appended_first=val1_override",
+		`appended_second="val2"`,
+		"",
+	}, "\n")
+	assert.Equal(t, expected, string(raw))
+}
+
+func TestFileRepo_SetAll_CreatesNewFile(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "new.kvf")
+	repo := NewFileRepo(filePath, false)
+
+	err := repo.SetAll([]*Item{
+		{Key: "a", Val: "1"},
+		{Key: "b", Val: "2", Quote: `"`},
+	})
+	require.NoError(t, err)
+
+	raw, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.Equal(t, "a=1\nb=\"2\"\n", string(raw))
+}
+
+func TestFileRepo_SetAll_EmptySlice(t *testing.T) {
+	t.Run("existing file unchanged without write", func(t *testing.T) {
+		dir := t.TempDir()
+		filePath := filepath.Join(dir, "existing.kvf")
+		initial := "# keep me\na=1\n"
+		require.NoError(t, os.WriteFile(filePath, []byte(initial), 0644))
+
+		counter := &countingAdapter{FileAdapter: fileop.NewFileAdapter(filePath, false)}
+		repo := &FileRepo{adapter: counter, parser: NewLineParser()}
+
+		require.NoError(t, repo.SetAll([]*Item{}))
+		require.NoError(t, repo.SetAll(nil))
+		assert.Equal(t, 0, counter.ensureUpdateCalls)
+
+		raw, err := os.ReadFile(filePath)
+		require.NoError(t, err)
+		assert.Equal(t, initial, string(raw))
+	})
+
+	t.Run("non-existent file is not created", func(t *testing.T) {
+		dir := t.TempDir()
+		filePath := filepath.Join(dir, "missing.kvf")
+		repo := NewFileRepo(filePath, false)
+
+		require.NoError(t, repo.SetAll([]*Item{}))
+		_, err := os.Stat(filePath)
+		assert.True(t, os.IsNotExist(err))
+	})
+}
+
+func TestFileRepo_ReplaceAll_OverwritesExistingAndDiscardsStaleKeys(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "replace.kvf")
+
+	// Include stale keys and even malformed/unclosed multi-line content to verify
+	// ReplaceAll does not parse the old file before overwriting.
+	initial := "stale1=old1\nstale2=old2\nbroken=\"unclosed multiline\n"
+	require.NoError(t, os.WriteFile(filePath, []byte(initial), 0644))
+
+	counter := &countingAdapter{FileAdapter: fileop.NewFileAdapter(filePath, false)}
+	repo := &FileRepo{
+		adapter: counter,
+		parser:  NewLineParser(),
+	}
+
+	err := repo.ReplaceAll([]*Item{
+		{IsComment: true, Val: "fresh file"},
+		{Key: "fresh1", Val: "v1"},
+		{Key: "fresh2", Val: "v2", Quote: `"`},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, counter.ensureWriteCalls, "ReplaceAll should perform a single EnsureWrite cycle")
+	assert.Equal(t, 0, counter.ensureUpdateCalls)
+	assert.Equal(t, 0, counter.readByLineCalls)
+
+	raw, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.Equal(t, "# fresh file\nfresh1=v1\nfresh2=\"v2\"\n", string(raw))
+
+	_, err = repo.Get("stale1")
+	assert.ErrorIs(t, err, ErrItemNotFound)
+}
+
+func TestFileRepo_ReplaceAll_CreatesFileIfNotExists(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "created.kvf")
+	repo := NewFileRepo(filePath, false)
+
+	err := repo.ReplaceAll([]*Item{
+		{Key: "k1", Val: "v1"},
+		{Key: "k2", Val: "v2"},
+	})
+	require.NoError(t, err)
+
+	raw, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.Equal(t, "k1=v1\nk2=v2\n", string(raw))
+}
+
+func TestFileRepo_ReplaceAll_EmptySlice(t *testing.T) {
+	t.Run("existing file truncated to empty", func(t *testing.T) {
+		dir := t.TempDir()
+		filePath := filepath.Join(dir, "truncate.kvf")
+		require.NoError(t, os.WriteFile(filePath, []byte("stale=value\n"), 0644))
+
+		repo := NewFileRepo(filePath, false)
+		require.NoError(t, repo.ReplaceAll([]*Item{}))
+
+		raw, err := os.ReadFile(filePath)
+		require.NoError(t, err)
+		assert.Empty(t, string(raw))
+
+		items, err := repo.FindAll()
+		require.NoError(t, err)
+		assert.Empty(t, *items)
+	})
+
+	t.Run("non-existent file created empty", func(t *testing.T) {
+		dir := t.TempDir()
+		filePath := filepath.Join(dir, "empty.kvf")
+		repo := NewFileRepo(filePath, false)
+
+		require.NoError(t, repo.ReplaceAll(nil))
+
+		raw, err := os.ReadFile(filePath)
+		require.NoError(t, err)
+		assert.Empty(t, string(raw))
+	})
 }

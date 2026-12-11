@@ -70,13 +70,42 @@ func (r *FileRepo) Get(key string) (*Item, error) {
 	return nil, ErrItemNotFound
 }
 
+// Set updates an existing item or appends a new item to the file.
 func (r *FileRepo) Set(item *Item) error {
+	return r.SetAll([]*Item{item})
+}
+
+// SetAll acquires the file lock once, reads existing items once, updates or
+// appends all incoming items in order (preserving existing quotes when an
+// incoming item's Quote is empty, and preserving comments and empty lines),
+// and writes the file once.
+func (r *FileRepo) SetAll(items []*Item) error {
+	if len(items) == 0 {
+		return nil
+	}
+
 	var collection = NewItemCollection()
 	read := r.makeReader(collection)
-	update := r.makeUpdater(collection, item)
+	update := r.makeBatchUpdater(collection, items)
 	write := r.makeWriter(collection)
 
 	return r.adapter.EnsureUpdate(read, update, write)
+}
+
+// ReplaceAll acquires the file lock once and writes items as the complete
+// contents of the file, discarding any previous keys without parsing the
+// existing file.
+func (r *FileRepo) ReplaceAll(items []*Item) error {
+	var collection = NewItemCollection()
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		collection.Add(item)
+	}
+	write := r.makeWriter(collection)
+
+	return r.adapter.EnsureWrite(write)
 }
 
 func (r *FileRepo) makeReader(collection *ItemCollection) fileop.ReaderFunc {
@@ -115,25 +144,42 @@ func (r *FileRepo) makeReader(collection *ItemCollection) fileop.ReaderFunc {
 	}
 }
 
-func (r *FileRepo) makeUpdater(collection *ItemCollection, incoming *Item) fileop.UpdateFunc {
+func (r *FileRepo) makeBatchUpdater(collection *ItemCollection, incomingItems []*Item) fileop.UpdateFunc {
 	return func() error {
 		if r.parser.IsInMultiLine() {
 			return fmt.Errorf("unclosed multi-line value for key: %s", r.parser.GetCurrentKey())
 		}
-		found := false
-		for k, item := range *collection.Items {
-			if item.Key == incoming.Key {
-				item.Val = incoming.Val
-				if incoming.Quote != "" {
-					item.Quote = incoming.Quote
-				}
-				(*collection.Items)[k] = item
-				found = true
-				break
+
+		keyIndex := make(map[string]int, len(*collection.Items))
+		for idx, item := range *collection.Items {
+			if item.IsEmpty || item.IsComment {
+				continue
+			}
+			if _, exists := keyIndex[item.Key]; !exists {
+				keyIndex[item.Key] = idx
 			}
 		}
-		if !found {
-			*collection.Items = append(*collection.Items, incoming)
+
+		for _, incoming := range incomingItems {
+			if incoming == nil {
+				continue
+			}
+			if !incoming.IsEmpty && !incoming.IsComment {
+				if idx, found := keyIndex[incoming.Key]; found {
+					item := (*collection.Items)[idx]
+					item.Val = incoming.Val
+					if incoming.Quote != "" {
+						item.Quote = incoming.Quote
+					}
+					(*collection.Items)[idx] = item
+					continue
+				}
+			}
+			copied := *incoming
+			*collection.Items = append(*collection.Items, &copied)
+			if !copied.IsEmpty && !copied.IsComment {
+				keyIndex[copied.Key] = len(*collection.Items) - 1
+			}
 		}
 		return nil
 	}
