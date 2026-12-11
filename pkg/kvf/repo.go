@@ -30,8 +30,11 @@ func NewFileRepo(filePath string, noErrorOnInaccessibleFile bool) *FileRepo {
 	}
 }
 
-func (r *FileRepo) FindAll() (*[]*Item, error) {
-	var collection = NewItemCollection()
+// FindAllCollection reads the file once and returns all parsed items wrapped in
+// an ItemCollection, allowing callers to look up multiple keys in a single pass
+// via ItemCollection.Get without re-reading the file.
+func (r *FileRepo) FindAllCollection() (*ItemCollection, error) {
+	collection := NewItemCollection()
 	err := r.adapter.ReadByLine(r.makeReader(collection))
 	if err != nil {
 		return nil, err
@@ -39,6 +42,14 @@ func (r *FileRepo) FindAll() (*[]*Item, error) {
 	// Check if we ended in the middle of a multi-line value
 	if r.parser.IsInMultiLine() {
 		return nil, fmt.Errorf("unclosed multi-line value for key: %s", r.parser.GetCurrentKey())
+	}
+	return collection, nil
+}
+
+func (r *FileRepo) FindAll() (*[]*Item, error) {
+	collection, err := r.FindAllCollection()
+	if err != nil {
+		return nil, err
 	}
 	return collection.Items, nil
 }
@@ -48,14 +59,9 @@ func (r *FileRepo) Get(key string) (*Item, error) {
 		return nil, fmt.Errorf("key is empty")
 	}
 
-	var collection = NewItemCollection()
-	err := r.adapter.ReadByLine(r.makeReader(collection))
+	collection, err := r.FindAllCollection()
 	if err != nil {
 		return nil, err
-	}
-	// Check if we ended in the middle of a multi-line value
-	if r.parser.IsInMultiLine() {
-		return nil, fmt.Errorf("unclosed multi-line value for key: %s", r.parser.GetCurrentKey())
 	}
 
 	for _, item := range *collection.Items {
